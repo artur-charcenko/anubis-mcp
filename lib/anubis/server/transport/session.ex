@@ -122,5 +122,11 @@ defmodule Anubis.Server.Transport.Session do
     dispatcher().dispatch_response(session, message, context)
   end
 
+  @doc """
+  Returns the principal that owns `session`, or `nil` when none was recorded.
+  """
+  @spec principal(session()) :: term()
+  defdelegate principal(session), to: Anubis.Server.Session
+
   defp dispatcher, do: Anubis.get_session_dispatcher()
 end
