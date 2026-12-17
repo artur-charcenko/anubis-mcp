@@ -73,6 +73,7 @@ defmodule Anubis.Server.Session do
           request_queue: :queue.queue(Scheduler.queued_request()),
           deferred_callbacks: :queue.queue(Scheduler.deferred_callback()),
           owner_ref: reference() | nil,
+          principal: term(),
           request_context: map() | nil
         }
 
@@ -88,7 +89,8 @@ defmodule Anubis.Server.Session do
     {:task_store,
      {[adapter: {:required, :atom}, name: {:required, {:custom, &Anubis.genserver_name/1}}], {:default, nil}}},
     {:pre_initialized, {:boolean, {:default, false}}},
-    {:owner, :pid}
+    {:owner, :pid},
+    {:principal, :any}
   ])
 
   @doc """
@@ -111,6 +113,9 @@ defmodule Anubis.Server.Session do
       Such a session calls the server's `init/2` for each stateless request it
       serves, with that request's client info, because no handshake ever runs
       it.
+    * `:principal` — the identity that owns the session, supplied by the
+      transport. It is persisted with the session and returned by `principal/1`.
+      Use a string or an integer so it survives a store round trip unchanged.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -128,6 +133,16 @@ defmodule Anubis.Server.Session do
       restart: :temporary,
       type: :worker
     }
+  end
+
+  @doc """
+  Returns the principal that owns the session, or `nil` when none was recorded.
+  """
+  @spec principal(GenServer.server()) :: term()
+  def principal(session) do
+    GenServer.call(session, :principal)
+  catch
+    :exit, _ -> nil
   end
 
   @doc """
@@ -193,6 +208,7 @@ defmodule Anubis.Server.Session do
       request_queue: :queue.new(),
       deferred_callbacks: :queue.new(),
       owner_ref: monitor_owner(opts[:owner]),
+      principal: opts[:principal],
       request_context: nil,
       request_meta: %{}
     }
@@ -221,6 +237,8 @@ defmodule Anubis.Server.Session do
   end
 
   @impl GenServer
+  def handle_call(:principal, _from, state), do: {:reply, state.principal, state}
+
   def handle_call({:mcp_request, decoded, transport_context}, from, state) when is_map(decoded) do
     state = merge_transport_assigns(state, transport_context)
     state = reset_session_expiry(state)
@@ -1027,6 +1045,7 @@ defmodule Anubis.Server.Session do
       init_meta: state.init_meta,
       log_level: state.log_level,
       pending_requests: state.pending_requests,
+      principal: Map.get(state, :principal),
       frame: Frame.to_saved(frame)
     }
   end
@@ -1054,6 +1073,7 @@ defmodule Anubis.Server.Session do
       init_meta: map["init_meta"] || %{},
       log_level: map["log_level"],
       pending_requests: map["pending_requests"] || %{},
+      principal: map["principal"],
       frame: Frame.from_saved(map["frame"] || %{})
     }
   end

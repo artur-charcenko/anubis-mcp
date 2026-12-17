@@ -25,6 +25,12 @@ if Code.ensure_loaded?(Plug) do
 
     - `:server` - The server process name (required)
     - `:session_header` - Custom header name for session ID (default: "mcp-session-id")
+    - `:session_principal` - `(Plug.Conn.t() -> term())` returning the identity that
+      owns the request (default: always `nil`). A session records the principal of
+      the `initialize` request that created it, and a later request on that session
+      from a different principal gets a 404, as does a request for a session id the
+      server did not issue. Return a string or an integer so the principal survives
+      a session store round trip unchanged.
     - `:request_timeout` - Request timeout in milliseconds (default: 30000)
     - `:subscriber_metadata` - A 1-arity function `(Plug.Conn.t() -> map())` called
       when an SSE stream is opened. Its return value is stored verbatim as the
@@ -76,13 +82,24 @@ if Code.ensure_loaded?(Plug) do
       session_header = Keyword.get(opts, :session_header, @default_session_header)
       request_timeout = Keyword.get(opts, :request_timeout, @default_timeout)
       subscriber_metadata = Keyword.get(opts, :subscriber_metadata, &__MODULE__.default_subscriber_metadata/1)
+      session_principal = Keyword.get(opts, :session_principal, &__MODULE__.default_session_principal/1)
 
       %{
         server: server,
         session_header: session_header,
         timeout: request_timeout,
-        subscriber_metadata: subscriber_metadata
+        subscriber_metadata: subscriber_metadata,
+        session_principal: session_principal
       }
+    end
+
+    @doc false
+    @spec default_session_principal(Plug.Conn.t()) :: nil
+    def default_session_principal(_conn), do: nil
+
+    defp resolve_principal(opts, conn) do
+      fun = Map.get(opts, :session_principal, &__MODULE__.default_session_principal/1)
+      fun.(conn)
     end
 
     @doc false
@@ -198,8 +215,10 @@ if Code.ensure_loaded?(Plug) do
     # GET request handler - establishes SSE connection
 
     defp handle_get(conn, %{transport: transport, session_header: session_header} = opts) do
-      if wants_sse?(conn) do
-        session_id = get_or_create_session_id(conn, session_header)
+      session_id = requested_session_id(conn, session_header) || ID.generate_session_id()
+
+      with true <- wants_sse?(conn) || {:error, :not_acceptable},
+           :ok <- authorize_session(opts, session_id, resolve_principal(opts, conn)) do
         metadata = resolve_subscriber_metadata(opts, conn)
         resume_from = parse_last_event_id(conn)
         {event_store, retry} = StreamableHTTP.resumability_config(transport)
@@ -223,7 +242,8 @@ if Code.ensure_loaded?(Plug) do
             send_error(conn, 500, "Could not establish SSE connection")
         end
       else
-        send_error(conn, 406, "Accept header must include text/event-stream")
+        {:error, :not_acceptable} -> send_error(conn, 406, "Accept header must include text/event-stream")
+        {:error, :not_found} -> send_error(conn, 404, "Session not found")
       end
     end
 
@@ -251,6 +271,7 @@ if Code.ensure_loaded?(Plug) do
         case maybe_parse_messages(body, opts.server) do
           {:ok, [message]} ->
             session_id = determine_session_id(conn, session_header, message)
+            principal = resolve_principal(opts, conn)
             context = build_request_context(conn, Map.get(opts, :auth_claims))
 
             Logging.transport_event("parsed_messages", %{
@@ -259,7 +280,7 @@ if Code.ensure_loaded?(Plug) do
               session_id: session_id
             })
 
-            process_message(conn, message, session_id, context, opts)
+            process_message(conn, message, session_id, principal, context, opts)
 
           {:ok, _batch} ->
             send_jsonrpc_error(
@@ -331,7 +352,7 @@ if Code.ensure_loaded?(Plug) do
       end
     end
 
-    defp process_message(conn, message, session_id, context, opts) do
+    defp process_message(conn, message, session_id, principal, context, opts) do
       cond do
         Stateless.request?(message) ->
           error =
@@ -342,13 +363,13 @@ if Code.ensure_loaded?(Plug) do
           send_jsonrpc_error(conn, error, extract_request_id(message))
 
         Message.is_notification(message) ->
-          handle_notification_message(conn, message, session_id, context, opts)
+          handle_notification_message(conn, message, session_id, principal, context, opts)
 
         Message.is_response(message) or Message.is_error(message) ->
-          handle_response_message(conn, message, session_id, context, opts)
+          handle_response_message(conn, message, session_id, principal, context, opts)
 
         Message.is_request(message) ->
-          handle_request_message(conn, message, session_id, context, opts)
+          handle_request_message(conn, message, session_id, principal, context, opts)
 
         true ->
           send_jsonrpc_error(
@@ -359,8 +380,8 @@ if Code.ensure_loaded?(Plug) do
       end
     end
 
-    defp handle_notification_message(conn, message, session_id, context, opts) do
-      case find_or_restore_session(opts, session_id, context) do
+    defp handle_notification_message(conn, message, session_id, principal, context, opts) do
+      case find_or_restore_session(opts, session_id, principal) do
         {:ok, session_pid} ->
           Session.dispatch_notification(session_pid, message, context)
 
@@ -373,8 +394,8 @@ if Code.ensure_loaded?(Plug) do
       end
     end
 
-    defp handle_response_message(conn, message, session_id, context, opts) do
-      case find_or_restore_session(opts, session_id, context) do
+    defp handle_response_message(conn, message, session_id, principal, context, opts) do
+      case find_or_restore_session(opts, session_id, principal) do
         {:ok, session_pid} ->
           Session.dispatch_response(session_pid, message, context)
 
@@ -387,8 +408,8 @@ if Code.ensure_loaded?(Plug) do
       end
     end
 
-    defp handle_request_message(conn, message, session_id, context, opts) do
-      case find_or_create_session(opts, session_id, message, context) do
+    defp handle_request_message(conn, message, session_id, principal, context, opts) do
+      case find_or_create_session(opts, session_id, message, principal) do
         {:ok, session_pid} ->
           if wants_sse?(conn) do
             handle_sse_request(conn, session_pid, message, session_id, context, opts)
@@ -490,29 +511,36 @@ if Code.ensure_loaded?(Plug) do
     defp handle_delete(conn, %{transport: transport, session_header: session_header} = opts) do
       case get_req_header(conn, session_header) do
         [session_id] when is_binary(session_id) and session_id != "" ->
-          StreamableHTTP.unregister_sse_handler(transport, session_id)
-
-          case StreamableHTTP.close_session_stream(transport, session_id) do
-            :ok ->
-              delete_session_from_store(opts, session_id)
-              stop_session_process(opts, session_id)
-
-              conn
-              |> put_resp_content_type("application/json")
-              |> send_resp(200, "{}")
-
-            {:error, reason} ->
-              Logging.transport_event(
-                "session_stream_delete_failed",
-                %{session_id: session_id, reason: inspect(reason)},
-                level: :error
-              )
-
-              send_error(conn, 500, "Failed to delete session stream")
+          case authorize_session(opts, session_id, resolve_principal(opts, conn)) do
+            :ok -> delete_authorized_session(conn, transport, session_id, opts)
+            {:error, :not_found} -> send_error(conn, 404, "Session not found")
           end
 
         _ ->
           send_error(conn, 400, "Session ID required")
+      end
+    end
+
+    defp delete_authorized_session(conn, transport, session_id, opts) do
+      StreamableHTTP.unregister_sse_handler(transport, session_id)
+
+      case StreamableHTTP.close_session_stream(transport, session_id) do
+        :ok ->
+          delete_session_from_store(opts, session_id)
+          stop_session_process(opts, session_id)
+
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(200, "{}")
+
+        {:error, reason} ->
+          Logging.transport_event(
+            "session_stream_delete_failed",
+            %{session_id: session_id, reason: inspect(reason)},
+            level: :error
+          )
+
+          send_error(conn, 500, "Failed to delete session stream")
       end
     end
 
@@ -526,35 +554,56 @@ if Code.ensure_loaded?(Plug) do
     # a multi-instance (horizontally scaled) deployment the request may be routed
     # to a node whose local registry has never seen it. A session persisted to
     # the configured `Session.Store` on one node is restored on another instead
-    # of 404ing. When the store cannot restore it (or none is configured), the
-    # client gets a 404 so it knows to re-`initialize` — the session is gone and
-    # silently auto-initializing an empty one would hide that.
-    defp find_or_restore_session(opts, session_id, _context) do
+    # of 404ing. When the store cannot restore it (or none is configured), or the
+    # session belongs to another principal, the client gets a 404 so it knows to
+    # re-`initialize`; silently auto-initializing an empty one would hide that.
+    defp find_or_restore_session(opts, session_id, principal) do
       case find_session(opts, session_id) do
         {:ok, pid} ->
-          {:ok, pid}
+          if Session.principal(pid) == principal, do: {:ok, pid}, else: {:error, :not_found}
 
         {:error, :not_found} ->
-          case restore_session_from_store(opts, session_id) do
-            {:ok, _} = ok -> ok
-            {:error, _} -> {:error, :not_found}
-          end
+          restore_session_from_store(opts, session_id, principal)
       end
     end
 
-    defp find_or_create_session(opts, session_id, message, _context) do
+    # A session is only ever created for an initialize request, under an id the
+    # server minted for it.
+    defp find_or_create_session(opts, session_id, message, principal) do
       case find_session(opts, session_id) do
         {:ok, pid} ->
-          {:ok, pid}
+          if Session.principal(pid) == principal, do: {:ok, pid}, else: {:error, :not_found}
 
         {:error, :not_found} when Message.is_initialize(message) ->
-          start_new_session(opts, session_id)
+          start_new_session(opts, session_id, principal: principal)
 
         {:error, :not_found} ->
-          case restore_session_from_store(opts, session_id) do
-            {:ok, _} = ok -> ok
-            {:error, _} -> {:error, :not_found}
-          end
+          restore_session_from_store(opts, session_id, principal)
+      end
+    end
+
+    # A stream or a delete on an id no session holds touches nothing, so only a
+    # session owned by another principal is refused.
+    defp authorize_session(opts, session_id, principal) do
+      owner =
+        case find_session(opts, session_id) do
+          {:ok, pid} -> {:found, Session.principal(pid)}
+          {:error, :not_found} -> stored_owner(opts, session_id)
+        end
+
+      case owner do
+        :none -> :ok
+        {:found, ^principal} -> :ok
+        {:found, _other} -> {:error, :not_found}
+      end
+    end
+
+    defp stored_owner(%{server: server}, session_id) do
+      with store when not is_nil(store) <- session_store_adapter(server),
+           {:ok, stored_state} <- store.load(session_id, []) do
+        {:found, stored_principal(stored_state)}
+      else
+        _ -> :none
       end
     end
 
@@ -592,22 +641,30 @@ if Code.ensure_loaded?(Plug) do
       end
     end
 
-    defp restore_session_from_store(%{server: server} = opts, session_id) do
-      case session_store_adapter(server) do
-        nil ->
-          {:error, :no_session}
+    defp restore_session_from_store(opts, session_id, principal) do
+      case load_stored_session(opts, session_id, principal) do
+        {:ok, stored_state} ->
+          start_new_session(opts, session_id,
+            pre_initialized: stored_state["initialized"] == true,
+            principal: principal
+          )
 
-        store ->
-          case store.load(session_id, []) do
-            {:ok, stored_state} ->
-              pre_initialized = stored_state["initialized"] == true
-              start_new_session(opts, session_id, pre_initialized: pre_initialized)
-
-            _ ->
-              {:error, :no_session}
-          end
+        {:error, _} ->
+          {:error, :not_found}
       end
     end
+
+    defp load_stored_session(%{server: server}, session_id, principal) do
+      with store when not is_nil(store) <- session_store_adapter(server),
+           {:ok, stored_state} <- store.load(session_id, []),
+           true <- stored_principal(stored_state) == principal do
+        {:ok, stored_state}
+      else
+        _ -> {:error, :not_found}
+      end
+    end
+
+    defp stored_principal(stored_state), do: stored_state["principal"] || stored_state[:principal]
 
     # Helper functions
 
@@ -638,28 +695,22 @@ if Code.ensure_loaded?(Plug) do
       end
     end
 
-    defp get_or_create_session_id(conn, session_header) do
+    defp requested_session_id(conn, session_header) do
       case get_req_header(conn, session_header) do
-        [session_id] when is_binary(session_id) and session_id != "" ->
-          session_id
-
-        _ ->
-          ID.generate_session_id()
+        [session_id] when is_binary(session_id) and session_id != "" -> session_id
+        _ -> nil
       end
     end
 
-    defp determine_session_id(conn, session_header, message) when Message.is_initialize(message) do
-      case get_req_header(conn, session_header) do
-        [session_id] when is_binary(session_id) and session_id != "" ->
-          session_id
-
-        _ ->
-          ID.generate_session_id()
-      end
+    # The server mints the id for every initialize request; a client-supplied
+    # header there is ignored. Any other request must name a session the server
+    # issued, and an absent header yields an id no session holds.
+    defp determine_session_id(_conn, _session_header, message) when Message.is_initialize(message) do
+      ID.generate_session_id()
     end
 
     defp determine_session_id(conn, session_header, _message) do
-      get_or_create_session_id(conn, session_header)
+      requested_session_id(conn, session_header) || ID.generate_session_id()
     end
 
     defp maybe_parse_messages(body, server) when is_binary(body) do
@@ -686,11 +737,7 @@ if Code.ensure_loaded?(Plug) do
     end
 
     defp maybe_add_session_header(conn, session_header, session_id) do
-      if get_req_header(conn, session_header) == [] do
-        put_resp_header(conn, session_header, session_id)
-      else
-        conn
-      end
+      put_resp_header(conn, session_header, session_id)
     end
 
     defp maybe_read_request_body(%{body_params: %Unfetched{aspect: :body_params}} = conn, %{timeout: timeout}) do

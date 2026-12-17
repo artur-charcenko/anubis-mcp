@@ -160,4 +160,18 @@ defmodule Anubis.MCP.IDTest do
       assert ID.valid_progress_token?(nil) == false
     end
   end
+
+  describe "generate_session_id/0" do
+    test "carries 256 bits of random data after the prefix" do
+      assert "session_" <> encoded = ID.generate_session_id()
+      assert {:ok, bytes} = Base.url_decode64(encoded, padding: false)
+      assert byte_size(bytes) == 32
+    end
+
+    test "does not repeat" do
+      ids = for _ <- 1..1_000, do: ID.generate_session_id()
+
+      assert length(Enum.uniq(ids)) == 1_000
+    end
+  end
 end

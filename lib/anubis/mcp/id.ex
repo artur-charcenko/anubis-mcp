@@ -78,10 +78,12 @@ defmodule Anubis.MCP.ID do
   end
 
   @doc """
-  Generates a unique session ID.
+  Generates an unguessable session ID.
 
-  Creates a standard ID with a "session_" prefix for clarity.
-  Session IDs are used to track HTTP sessions in transports.
+  The ID is a "session_" prefix followed by 256 bits from
+  `:crypto.strong_rand_bytes/1`, URL-safe Base64 encoded without padding.
+  Session IDs are bearer credentials for HTTP sessions in transports, so they
+  carry no timestamp or process information.
 
   ## Examples
 
@@ -91,7 +93,7 @@ defmodule Anubis.MCP.ID do
   """
   @spec generate_session_id() :: String.t()
   def generate_session_id do
-    "session_" <> generate()
+    "session_" <> Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
   end
 
   @doc """
