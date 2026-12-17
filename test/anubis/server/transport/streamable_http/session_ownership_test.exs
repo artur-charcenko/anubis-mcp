@@ -8,6 +8,7 @@ defmodule Anubis.Server.Transport.StreamableHTTP.SessionOwnershipTest do
   alias Anubis.Server.Supervisor, as: ServerSupervisor
   alias Anubis.Server.Transport.StreamableHTTP
   alias Anubis.Server.Transport.StreamableHTTP.Plug, as: StreamableHTTPPlug
+  alias Anubis.Test.MockSessionStore
 
   @moduletag capture_log: true
 
@@ -186,6 +187,67 @@ defmodule Anubis.Server.Transport.StreamableHTTP.SessionOwnershipTest do
       [session_id] = opts |> initialize(nil) |> get_resp_header("mcp-session-id")
 
       assert ping(opts, session_id, "anyone").status == 200
+    end
+  end
+
+  describe "sessions persisted in a session store" do
+    setup %{opts: opts} do
+      start_supervised!(MockSessionStore)
+      MockSessionStore.reset!()
+
+      key = {ServerSupervisor, StubServer, :session_config}
+      :persistent_term.put(key, Map.put(:persistent_term.get(key), :session_store, {MockSessionStore, []}))
+
+      %{opts: opts}
+    end
+
+    defp save_stored(session_id, state) do
+      :ok = MockSessionStore.save(session_id, Map.merge(%{"initialized" => true}, state), [])
+    end
+
+    defp stream_or_delete(method, opts, session_id, principal) do
+      method
+      |> conn("/")
+      |> assign(:principal, principal)
+      |> put_req_header("accept", "text/event-stream")
+      |> put_req_header("mcp-session-id", session_id)
+      |> StreamableHTTPPlug.call(opts)
+    end
+
+    test "the owning principal restores it", %{opts: opts, session_sup: session_sup} do
+      save_stored("stored-session", %{"principal" => "alice"})
+
+      assert ping(opts, "stored-session", "alice").status == 200
+      assert session_count(session_sup) == 1
+    end
+
+    test "a different principal cannot restore it", %{opts: opts, session_sup: session_sup} do
+      save_stored("stored-session", %{"principal" => "alice"})
+
+      conn = ping(opts, "stored-session", "mallory")
+
+      assert conn.status == 404
+      assert conn.resp_body =~ "Session not found"
+      assert session_count(session_sup) == 0
+    end
+
+    test "a different principal cannot open its stream or delete it", %{opts: opts} do
+      save_stored("stored-session", %{"principal" => "alice"})
+
+      assert stream_or_delete(:get, opts, "stored-session", "mallory").status == 404
+      assert stream_or_delete(:delete, opts, "stored-session", "mallory").status == 404
+      assert {:ok, _state} = MockSessionStore.load("stored-session", [])
+    end
+
+    test "a row saved without a principal is not restored for an identified request", %{
+      opts: opts,
+      session_sup: session_sup
+    } do
+      save_stored("legacy-session", %{})
+
+      assert ping(opts, "legacy-session", "alice").status == 404
+      assert stream_or_delete(:get, opts, "legacy-session", "alice").status == 404
+      assert session_count(session_sup) == 0
     end
   end
 end

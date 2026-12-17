@@ -28,8 +28,9 @@ if Code.ensure_loaded?(Plug) do
     - `:session_principal` - `(Plug.Conn.t() -> term())` returning the identity that
       owns the request (default: always `nil`). A session records the principal of
       the `initialize` request that created it, and a later request on that session
-      from a different principal gets a 404, as does a request for a session id the
-      server did not issue. Return a string or an integer so the principal survives
+      from a different principal gets a 404, as does a POST for a session id the
+      server did not issue. A GET or DELETE for an id no session holds is not
+      refused, since it touches no session. Return a string or an integer so the principal survives
       a session store round trip unchanged.
     - `:request_timeout` - Request timeout in milliseconds (default: 30000)
     - `:subscriber_metadata` - A 1-arity function `(Plug.Conn.t() -> map())` called
@@ -550,6 +551,25 @@ if Code.ensure_loaded?(Plug) do
       mod.lookup_session(name, session_id)
     end
 
+    # Who owns a session id: a live local process, a persisted row on the
+    # configured `Session.Store`, or nobody. Every ownership decision derives
+    # from this one answer.
+    defp session_owner(opts, session_id) do
+      case find_session(opts, session_id) do
+        {:ok, pid} -> {:live, pid, Session.principal(pid)}
+        {:error, :not_found} -> stored_owner(opts, session_id)
+      end
+    end
+
+    defp stored_owner(%{server: server}, session_id) do
+      with store when not is_nil(store) <- session_store_adapter(server),
+           {:ok, stored_state} <- store.load(session_id, []) do
+        {:stored, stored_principal(stored_state), stored_state}
+      else
+        _ -> :none
+      end
+    end
+
     # Notifications and responses arrive on a session that already exists, but in
     # a multi-instance (horizontally scaled) deployment the request may be routed
     # to a node whose local registry has never seen it. A session persisted to
@@ -558,52 +578,32 @@ if Code.ensure_loaded?(Plug) do
     # session belongs to another principal, the client gets a 404 so it knows to
     # re-`initialize`; silently auto-initializing an empty one would hide that.
     defp find_or_restore_session(opts, session_id, principal) do
-      case find_session(opts, session_id) do
-        {:ok, pid} ->
-          if Session.principal(pid) == principal, do: {:ok, pid}, else: {:error, :not_found}
-
-        {:error, :not_found} ->
-          restore_session_from_store(opts, session_id, principal)
+      case session_owner(opts, session_id) do
+        {:live, pid, ^principal} -> {:ok, pid}
+        {:stored, ^principal, stored_state} -> restore_session(opts, session_id, stored_state, principal)
+        _ -> {:error, :not_found}
       end
     end
 
     # A session is only ever created for an initialize request, under an id the
     # server minted for it.
     defp find_or_create_session(opts, session_id, message, principal) do
-      case find_session(opts, session_id) do
-        {:ok, pid} ->
-          if Session.principal(pid) == principal, do: {:ok, pid}, else: {:error, :not_found}
-
-        {:error, :not_found} when Message.is_initialize(message) ->
-          start_new_session(opts, session_id, principal: principal)
-
-        {:error, :not_found} ->
-          restore_session_from_store(opts, session_id, principal)
+      case session_owner(opts, session_id) do
+        :none when Message.is_initialize(message) -> start_new_session(opts, session_id, principal: principal)
+        {:live, pid, ^principal} -> {:ok, pid}
+        {:stored, ^principal, stored_state} -> restore_session(opts, session_id, stored_state, principal)
+        _ -> {:error, :not_found}
       end
     end
 
     # A stream or a delete on an id no session holds touches nothing, so only a
     # session owned by another principal is refused.
     defp authorize_session(opts, session_id, principal) do
-      owner =
-        case find_session(opts, session_id) do
-          {:ok, pid} -> {:found, Session.principal(pid)}
-          {:error, :not_found} -> stored_owner(opts, session_id)
-        end
-
-      case owner do
+      case session_owner(opts, session_id) do
         :none -> :ok
-        {:found, ^principal} -> :ok
-        {:found, _other} -> {:error, :not_found}
-      end
-    end
-
-    defp stored_owner(%{server: server}, session_id) do
-      with store when not is_nil(store) <- session_store_adapter(server),
-           {:ok, stored_state} <- store.load(session_id, []) do
-        {:found, stored_principal(stored_state)}
-      else
-        _ -> :none
+        {:live, _pid, ^principal} -> :ok
+        {:stored, ^principal, _stored_state} -> :ok
+        _ -> {:error, :not_found}
       end
     end
 
@@ -641,27 +641,11 @@ if Code.ensure_loaded?(Plug) do
       end
     end
 
-    defp restore_session_from_store(opts, session_id, principal) do
-      case load_stored_session(opts, session_id, principal) do
-        {:ok, stored_state} ->
-          start_new_session(opts, session_id,
-            pre_initialized: stored_state["initialized"] == true,
-            principal: principal
-          )
-
-        {:error, _} ->
-          {:error, :not_found}
-      end
-    end
-
-    defp load_stored_session(%{server: server}, session_id, principal) do
-      with store when not is_nil(store) <- session_store_adapter(server),
-           {:ok, stored_state} <- store.load(session_id, []),
-           true <- stored_principal(stored_state) == principal do
-        {:ok, stored_state}
-      else
-        _ -> {:error, :not_found}
-      end
+    defp restore_session(opts, session_id, stored_state, principal) do
+      start_new_session(opts, session_id,
+        pre_initialized: stored_state["initialized"] == true,
+        principal: principal
+      )
     end
 
     defp stored_principal(stored_state), do: stored_state["principal"] || stored_state[:principal]
